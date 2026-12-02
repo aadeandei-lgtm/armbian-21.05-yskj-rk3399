@@ -159,7 +159,14 @@ jobs:
         run: |
           set -eux
           F="${IMG}.gz"
-          TAG="v2.0-trixie-${PART_MB}m"
+          # Nama tag mengikuti ukuran media: 6144 MiB -> p6gb, 8192 -> p8gb.
+          # Ukuran yang bukan kelipatan 1024 tetap diekspresikan dalam MiB (mis. p2560m)
+          # supaya tidak menyesatkan (2560 MiB bukan 3 GiB).
+          if [ $(( PART_MB % 1024 )) -eq 0 ]; then
+            TAG="p$(( PART_MB / 1024 ))gb"
+          else
+            TAG="p${PART_MB}m"
+          fi
           echo "TAG=$TAG" >> "$GITHUB_ENV"
           if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" "$F" -R "$GITHUB_REPOSITORY" --clobber
