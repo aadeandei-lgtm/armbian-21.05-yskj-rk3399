@@ -13,6 +13,9 @@ name: Build Debian trixie image (YSKJ RK3399)
 # Runner x86_64 dipakai karena runner arm64 tidak tersedia untuk repo private di plan gratis;
 # eksekusi arm64 dilakukan lewat qemu-user-static + binfmt_misc, yang TERSEDIA di runner
 # (VM penuh dengan root) tetapi DIBLOKIR di container sandbox.
+#
+# Nama berkas & tag rilis MENGIKUTI ukuran partisi, supaya build 6144 MiB tidak menimpa
+# aset 2560 MiB yang sudah terverifikasi (v2.0-trixie).
 
 on:
   workflow_dispatch:
@@ -28,13 +31,12 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 120
 
     env:
       UUID_ROOT: 3be65276-8ff5-4138-a383-5d63deb792ec
       PART_MB: ${{ inputs.partition_mb }}
       BASE_TAG: v1.0-yskj-rk3399
-      OUT_TAG: v2.0-trixie
 
     steps:
       - name: Checkout
@@ -66,9 +68,6 @@ jobs:
               | sudo tee /proc/sys/fs/binfmt_misc/register >/dev/null || true
           fi
           ls /proc/sys/fs/binfmt_misc/ | head
-          # bukti nyata: jalankan binary arm64
-          sudo install -m755 "$QEMU" /tmp/q
-          printf '\x7fELF' | head -c4 >/dev/null || true
 
       - name: Ambil image dasar (sumber kernel + bootloader)
         env:
@@ -104,7 +103,6 @@ jobs:
         run: |
           set -eux
           export DEBIAN_FRONTEND=noninteractive
-          QEMU=$(command -v qemu-aarch64-static || command -v qemu-aarch64)
           # binfmt sudah aktif di runner -> debootstrap bisa langsung dua tahap.
           # (Di container sandbox ini mustahil: binfmt_misc diblokir -> Exec format error.)
           sudo -E debootstrap --arch=arm64 --variant=minbase \
@@ -132,26 +130,27 @@ jobs:
         run: |
           set -eux
           mkdir -p out
-          sudo bash scripts/build/assemble.sh rootfs work/base/base.img \
-            "out/armbian_trixie_yskj_rk3399.img" "$PART_MB"
-          sudo chown "$(id -u):$(id -g)" out/armbian_trixie_yskj_rk3399.img
+          IMG="out/armbian_trixie_yskj_rk3399-${PART_MB}m.img"
+          echo "IMG=$IMG" >> "$GITHUB_ENV"
+          sudo bash scripts/build/assemble.sh rootfs work/base/base.img "$IMG" "$PART_MB"
+          sudo chown "$(id -u):$(id -g)" "$IMG"
           ls -l out/
 
       - name: Verifikasi citra
         run: |
           set -eux
           # verify.sh membuka partisi lewat losetup -> butuh root di runner
-          sudo bash scripts/verify.sh "out/armbian_trixie_yskj_rk3399.img" --image
-          gzip -9 -c out/armbian_trixie_yskj_rk3399.img > "out/armbian_trixie_yskj_rk3399.img.gz"
-          gzip -t "out/armbian_trixie_yskj_rk3399.img.gz"
+          sudo bash scripts/verify.sh "$IMG" --image
+          gzip -9 -c "$IMG" > "${IMG}.gz"
+          gzip -t "${IMG}.gz"
           ls -l out/
           sha256sum out/*.img.gz
 
       - name: Unggah artefak
         uses: actions/upload-artifact@v4
         with:
-          name: armbian-trixie-yskj-rk3399
-          path: out/armbian_trixie_yskj_rk3399.img.gz
+          name: armbian-trixie-yskj-rk3399-${{ inputs.partition_mb }}m
+          path: out/*.img.gz
           retention-days: 14
 
       - name: Terbitkan sebagai release
@@ -159,13 +158,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -eux
-          F=out/armbian_trixie_yskj_rk3399.img.gz
-          if gh release view "$OUT_TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$OUT_TAG" "$F" -R "$GITHUB_REPOSITORY" --clobber
+          F="${IMG}.gz"
+          TAG="v2.0-trixie-${PART_MB}m"
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$F" -R "$GITHUB_REPOSITORY" --clobber
           else
-            gh release create "$OUT_TAG" "$F" -R "$GITHUB_REPOSITORY" \
-              --title "Debian trixie 13 (YSKJ/YS-A99 RK3399) — rootfs trixie" \
+            gh release create "$TAG" "$F" -R "$GITHUB_REPOSITORY" \
+              --title "Debian trixie 13 (YSKJ/YS-A99 RK3399) — partisi ${PART_MB} MiB" \
               --notes-file release-notes-trixie.md
           fi
-          gh release view "$OUT_TAG" -R "$GITHUB_REPOSITORY" --json tagName,assets \
+          gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json tagName,assets \
             --jq '{tag:.tagName, assets:[.assets[]|{name,size,state}]}'
