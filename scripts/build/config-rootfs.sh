@@ -131,11 +131,13 @@ rm -rf "$R/var/lib/apt/lists"/*
 chroot "$R" /usr/bin/env bash -c 'apt-get clean' || true
 
 echo "=== 12. Verifikasi rootfs ==="
-du -sh "$R" | sed 's/^/  ukuran: /'
+# /proc /sys /dev masih ter-bind-mount di sini; du pada /proc keluar non-zero
+# dan `set -e` akan membunuh skrip padahal rootfs-nya baik-baik saja.
+du -sh --exclude=proc --exclude=sys --exclude=dev "$R" 2>/dev/null | sed 's/^/  ukuran: /' || true
 grep -E '^(PRETTY_NAME|VERSION_ID)=' "$R/etc/os-release" | sed 's/^/  /'
 printf '  paket terdaftar : '; grep -c '^Package:' "$R/var/lib/dpkg/status"
 printf '  /sbin/init      : '; readlink -f "$R/sbin/init"
 printf '  arch /bin/bash  : '; file -b "$R/bin/bash"
 printf '  kernel image    : '; ls -l "$R/boot/Image" 2>/dev/null | awk '{print $5" byte"}'
-printf '  armbianEnv rootdev: '; grep -o 'rootdev=[^ ]*' "$R/boot/armbianEnv.txt" 2>/dev/null
+printf '  armbianEnv rootdev: '; grep -o 'rootdev=[^ ]*' "$R/boot/armbianEnv.txt" 2>/dev/null || echo "(tidak ada)"
 echo "SELESAI config-rootfs"

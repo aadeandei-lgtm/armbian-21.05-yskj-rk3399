@@ -140,7 +140,8 @@ jobs:
       - name: Verifikasi citra
         run: |
           set -eux
-          bash scripts/verify.sh "out/armbian_trixie_yskj_rk3399.img" --image
+          # verify.sh membuka partisi lewat losetup -> butuh root di runner
+          sudo bash scripts/verify.sh "out/armbian_trixie_yskj_rk3399.img" --image
           gzip -9 -c out/armbian_trixie_yskj_rk3399.img > "out/armbian_trixie_yskj_rk3399.img.gz"
           gzip -t "out/armbian_trixie_yskj_rk3399.img.gz"
           ls -l out/
