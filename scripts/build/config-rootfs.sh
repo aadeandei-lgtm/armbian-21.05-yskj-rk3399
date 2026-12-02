@@ -57,14 +57,22 @@ sed -i 's/^#\?PasswordAuthentication.*/PasswordAuthentication yes/' "$R/etc/ssh/
 sed -i 's/^#\?UsePAM.*/UsePAM yes/' "$R/etc/ssh/sshd_config"
 grep -E '^(PermitRootLogin|PasswordAuthentication|UsePAM)' "$R/etc/ssh/sshd_config" | sed 's/^/  /'
 
-echo "=== 7. Jaringan: DHCP di eth0 lewat systemd-networkd ==="
+echo "=== 7. Jaringan: DHCP untuk ethernet apa pun (RK3399 menamai NIC 'end0') ==="
+# Jangan pakai Name=eth0. Kernel 5.10 menamai stmmac sebagai end0 (predictable
+# name), sehingga config yang hanya match eth0 tidak pernah aktif -> tanpa IP.
+# Type=ether mencakup end0, eth0, dan nama lain tanpa menebak.
 mkdir -p "$R/etc/systemd/network"
-cat > "$R/etc/systemd/network/10-eth0.network" <<'EOF'
+rm -f "$R/etc/systemd/network/10-eth0.network"
+cat > "$R/etc/systemd/network/10-ethernet.network" <<'EOF'
 [Match]
-Name=eth0
+Type=ether
 
 [Network]
 DHCP=yes
+EOF
+cat > "$R/etc/resolv.conf" <<'EOF'
+nameserver 1.1.1.1
+nameserver 8.8.8.8
 EOF
 cat > "$R/etc/systemd/resolved.conf" <<'EOF'
 [Resolve]
@@ -78,6 +86,36 @@ cat > "$R/etc/systemd/system/serial-getty@ttyS2.service.d/override.conf" <<'EOF'
 [Service]
 ExecStart=
 ExecStart=-/sbin/agetty -o '-p -- \\u' --keep-baud 1500000,115200,57600,38400,9600 %I $TERM
+EOF
+
+echo "=== 8b. Waktu: timesyncd + simpan ke RTC (RK808 tanpa baterai -> jam mundur) ==="
+cat > "$R/etc/systemd/timesyncd.conf" <<'EOF'
+[Time]
+NTP=0.id.pool.ntp.org 1.id.pool.ntp.org time.google.com
+FallbackNTP=0.debian.pool.ntp.org 1.debian.pool.ntp.org
+EOF
+cat > "$R/etc/systemd/system/rtc-sync.service" <<'EOF'
+[Unit]
+Description=Sinkronkan RTC hardware dengan sistem
+DefaultDependencies=no
+After=systemd-timesyncd.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c '/sbin/hwclock --hctosys --utc 2>/dev/null || true'
+ExecStop=/bin/sh -c '/sbin/hwclock --systohc --utc 2>/dev/null || true'
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+echo "=== 8c. Penanda build (supaya versi yang di-flash bisa dikenali) ==="
+cat > "$R/etc/armbian-trixie-build" <<EOF
+image : armbian_trixie_yskj_rk3399
+distro: Debian $(cat "$R/etc/debian_version" 2>/dev/null)
+date  : $(date -u +%Y-%m-%dT%H:%M:%SZ)
+netfix: end0/Type=ether + timesyncd + rtc-sync
 EOF
 
 echo "=== 9. Auto-resize rootfs saat boot pertama ==="
@@ -120,6 +158,8 @@ chroot "$R" /usr/bin/env bash -c '
   systemctl enable ssh.service
   systemctl enable systemd-networkd.service
   systemctl enable systemd-resolved.service || true
+  systemctl enable systemd-timesyncd.service || true
+  systemctl enable rtc-sync.service || true
   systemctl enable serial-getty@ttyS2.service
   systemctl enable firstboot-resize.service
   systemctl set-default multi-user.target

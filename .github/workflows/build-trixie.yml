@@ -107,7 +107,7 @@ jobs:
           # (Di container sandbox ini mustahil: binfmt_misc diblokir -> Exec format error.)
           sudo -E debootstrap --arch=arm64 --variant=minbase \
             --components=main \
-            --include=ca-certificates,curl,e2fsprogs,iproute2,kmod,rsync,systemd,systemd-sysv,udev,openssh-server,cloud-guest-utils \
+            --include=ca-certificates,curl,e2fsprogs,iproute2,kmod,rsync,systemd,systemd-sysv,udev,openssh-server,cloud-guest-utils,systemd-timesyncd,util-linux \
             trixie rootfs http://deb.debian.org/debian
           sudo chroot rootfs /usr/bin/env bash -c 'echo "OK: $(cat /etc/debian_version) $(uname -m)"'
           sudo chroot rootfs /usr/bin/env bash -c 'dpkg --print-architecture; file -b /bin/bash || true'
