@@ -1,0 +1,51 @@
+MANIFEST — Armbian 21.05.1 Focal, YSKJ / YS-A99 (RK3399), image diperbaiki
+Dibuat: 2026-12-02 (UTC)
+
+== ARTEFAK ==
+nama    : armbian_21.05_yskj_rebuilt.img.gz
+ukuran  : 493981477 byte (471,1 MiB)
+sha256  : c766be1fc4202754133b841cd58603e0119a3e3f677f3810c02ad487922ae86e
+md5     : 944bee4322a350267047a1ded536078f
+
+nama (setelah ekstrak): armbian_21.05_yskj_rebuilt.img
+ukuran                 : 2638217216 byte (2,46 GiB)
+sha256                 : 913055765ef0581f6db387268898a740176218755f11ea5807bc8f4ac2069a28
+
+== SUMBER ==
+url    : https://files.kos.org.cn/rockchip/YSKJ_RK3399/Armbian/armbian_21.05_server_full.img.gz
+md5.gz : ef89649e1200502e74994f998682830a
+ukuran : 493369542 byte (terpotong; menuntut 28,83 GiB)
+
+== LAYOUT ==
+MBR signature      : 55 AA
+p1                 : type=0x83  start_lba=32768  sectors=5120000  (2,44 GiB)
+perlu s.d. byte    : 2638217216  (pas, selisih 0)
+filesystem         : ext4  block_size=4096  blocks=640000
+rootfs UUID        : 3be65276-8ff5-4138-a383-5d63deb792ec
+rootdev (env)      : UUID=3be65276-8ff5-4138-a383-5d63deb792ec  (cocok)
+
+bootloader:
+  sector 64     : 3b 8c dc fc  (IDB / 0xFCDC8C3B)
+  sector 16384  : 4c 4f 41 44 45 52 20 20  ("LOADER  ")
+  sector 24576  : 42 4c 33 58  ("BL3X")
+  non-zero 16 MiB pertama: 2563720 byte
+
+== LANGKAH PERBAIKAN ==
+1. cp --sparse=always sumber -> salinan
+2. truncate -s 30953963520  (pad nol ke ukuran tabel partisi)
+3. e2fsck -fy   -> bitmap grup 32+ diperbaiki, 44509 file, 481772/7553024 blok
+4. resize2fs -> 640000 blok (2621440000 byte)
+5. truncate -s 2638217216 + entri MBR p1 diset 5120000 sektor
+6. e2fsck -fn final: bersih
+7. mount ro + tar -cf /dev/null . : seluruh file terbaca, tanpa error
+8. gzip -9 -> gzip -t: UTUH
+
+== YANG TIDAK DIUBAH ==
+- region 0..16 MiB (bootloader)
+- /boot/Image, vmlinuz-5.10.35-rockchip64, dtb-5.10.35-rockchip64
+- /boot/armbianEnv.txt, /boot/boot.scr
+- UUID filesystem (dipertahankan, bukan dibuat ulang)
+
+== CATATAN ==
+- U-Boot di dalam image melaporkan model = 'Orange Pi RK3399 Board' (bawaan vendor).
+- Image ini belum diuji boot di perangkat fisik; yang terverifikasi adalah struktur & checksum.
