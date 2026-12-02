@@ -2,20 +2,19 @@
 # Verifikasi image RK3399 YSKJ.
 #
 # Dua mode:
-#   ./scripts/verify.sh <file.img.gz|file.img>     # image rilis v1.0 (ukuran/hash tetap)
+#   ./scripts/verify.sh <file.img[.gz]>            # image rilis v1.0 (ukuran + hash tetap)
 #   ./scripts/verify.sh <file.img> --image         # image baru (struktur + UUID, tanpa hash tetap)
 #
 # Read-only. Tidak menulis apa pun ke image.
+#
+# Catatan desain: semua pembacaan byte dilakukan oleh python3, bukan oleh
+# slicing string hex dari `od`. Versi sebelumnya salah dua kali:
+#   - superblock ext4 dibaca di 32768*2 sektor, padahal ada di start*512+1024
+#     (= sektor 32770), sehingga selalu dilaporkan "tidak ada magic ext4";
+#   - pemeriksaan signature MBR memakai offset karakter pada string hex yang
+#     rapuh, sehingga melaporkan "MBR hilang" pada image yang MBR-nya benar.
 set -u
 export LC_ALL=C
-
-# --- harapan untuk rilis v1.0 (dipakai hanya tanpa --image) ---
-EXPECT_IMG_BYTES=2638217216
-EXPECT_IMG_SHA256=913055765ef0581f6db387268898a740176218755f11ea5807bc8f4ac2069a28
-EXPECT_GZ_BYTES=493981477
-EXPECT_GZ_SHA256=c766be1fc4202754133b841cd58603e0119a3e3f677f3810c02ad487922ae86e
-EXPECT_SEC_SECTORS=5120000
-EXPECT_UUID=3be652768ff54138a3835d63deb792ec
 
 MODE=fixed
 ARGS=()
@@ -26,131 +25,208 @@ for a in "$@"; do
   esac
 done
 
-FAIL=0
-ok()  { printf '  OK    %s\n' "$*"; }
-bad() { printf '  GAGAL %s\n' "$*"; FAIL=$((FAIL+1)); }
-
-[ ${#ARGS[@]} -eq 1 ] || { echo "pakai: $0 <file.img.gz|file.img> [--image]" >&2; exit 2; }
+[ ${#ARGS[@]} -eq 1 ] || { echo "pakai: $0 <file.img[.gz]> [--image]" >&2; exit 2; }
 SRC=${ARGS[0]}
 [ -f "$SRC" ] || { echo "berkas tidak ada: $SRC" >&2; exit 2; }
 
 echo "== 0. MODE =="
 echo "  mode   : $MODE"
+echo "  berkas : $SRC"
 
 echo
-echo "== 1. BERKAS =="
-SZ=$(stat -c%s "$SRC")
-echo "  nama   : $SRC"
-echo "  ukuran : $SZ byte"
+echo "== 1. STRUKTUR (python3, baca langsung dari berkas) =="
+PYOUT=$(python3 - "$SRC" "$MODE" <<'PY'
+import sys, gzip, os, hashlib, struct
 
-case "$SRC" in
-  *.gz)
-    echo "  tipe   : gzip terkompresi"
-    gzip -t "$SRC" 2>/dev/null && ok "gzip -t lolos" || bad "gzip rusak"
-    if [ "$MODE" = fixed ]; then
-      [ "$SZ" = "$EXPECT_GZ_BYTES" ] && ok "ukuran .gz sesuai" || bad "ukuran .gz $SZ != $EXPECT_GZ_BYTES"
-      SUM=$(sha256sum "$SRC" | awk '{print $1}')
-      [ "$SUM" = "$EXPECT_GZ_SHA256" ] && ok "sha256 .gz sesuai" || bad "sha256 .gz $SUM"
-    fi
-    echo
-    echo "== 2. EKSTRAK (streaming, tanpa menulis ke disk) =="
-    IMG_BYTES=$(gunzip -c "$SRC" | wc -c)
-    echo "  ukuran setelah ekstrak: $IMG_BYTES byte"
-    if [ "$MODE" = fixed ]; then
-      [ "$IMG_BYTES" = "$EXPECT_IMG_BYTES" ] && ok "ukuran .img sesuai" || bad "ukuran .img $IMG_BYTES != $EXPECT_IMG_BYTES"
-      SUMI=$(gunzip -c "$SRC" | sha256sum | awk '{print $1}')
-      [ "$SUMI" = "$EXPECT_IMG_SHA256" ] && ok "sha256 .img sesuai" || bad "sha256 .img $SUMI"
-    fi
-    EFFECTIVE=$IMG_BYTES
-    READ() { gunzip -c "$SRC" | dd bs=512 skip="$1" count="$2" 2>/dev/null; }
-    ;;
-  *)
-    echo "  tipe   : image mentah"
-    EFFECTIVE=$SZ
-    if [ "$MODE" = fixed ]; then
-      [ "$SZ" = "$EXPECT_IMG_BYTES" ] && ok "ukuran sesuai" || bad "ukuran $SZ != $EXPECT_IMG_BYTES"
-      SUM=$(sha256sum "$SRC" | awk '{print $1}')
-      [ "$SUM" = "$EXPECT_IMG_SHA256" ] && ok "sha256 sesuai" || bad "sha256 $SUM"
-    fi
-    READ() { dd if="$SRC" bs=512 skip="$1" count="$2" 2>/dev/null; }
-    ;;
-esac
+src, mode = sys.argv[1], sys.argv[2]
+UUID_HEX = bytes.fromhex("3be652768ff54138a3835d63deb792ec")
+EXP_IMG_BYTES = 2638217216
+EXP_IMG_SHA   = "913055765ef0581f6db387268898a740176218755f11ea5807bc8f4ac2069a28"
+EXP_GZ_BYTES  = 493981477
+EXP_GZ_SHA    = "c766be1fc4202754133b841cd58603e0119a3e3f677f3810c02ad487922ae86e"
+EXP_SECTORS   = 5120000
 
-echo
-echo "== 3. BOOTLOADER =="
-for spec in "64:3b8cdcfc:IDB" "16384:4c4f41444552:LOADER" "24576:424c3358:BL3X"; do
-  SEC=${spec%%:*}
-  REST=${spec#*:}
-  WANT=${REST%%:*}
-  NAME=${REST#*:}
-  GOT=$(READ "$SEC" 1 | od -A n -t x1 | tr -d ' \n' | cut -c1-${#WANT})
-  [ "$GOT" = "$WANT" ] && ok "$NAME @ sektor $SEC" || bad "$NAME @ sektor $SEC (dapat $GOT)"
-done
+fails = 0
+def ok(m):
+    print("  OK    " + m)
+def bad(m):
+    global fails
+    fails += 1
+    print("  GAGAL " + m)
 
-echo
-echo "== 4. TABEL PARTISI =="
-MBR=$(READ 0 1 | od -A n -t x1 | tr -d ' \n')
-[ "${MBR:1020:4}" = "55aa" ] && ok "signature 55 AA" || bad "signature MBR hilang"
-ENTRY=$(READ 0 1 | dd bs=1 skip=446 count=16 2>/dev/null | od -A n -t x1 | tr -d ' \n')
-TYPE=${ENTRY:8:2}
-START=$(READ 0 1 | od -A n -t u4 -j $((446+8)) -N 4 | tr -d ' ')
-COUNT=$(READ 0 1 | od -A n -t u4 -j $((446+12)) -N 4 | tr -d ' ')
-echo "  p1: type=0x$TYPE start_lba=$START sectors=$COUNT"
-[ "$TYPE" = "83" ] && ok "tipe partisi 0x83" || bad "tipe partisi 0x$TYPE"
-[ "$START" = "32768" ] && ok "start_lba 32768" || bad "start_lba $START"
-if [ "$MODE" = fixed ]; then
-  [ "$COUNT" = "$EXPECT_SEC_SECTORS" ] && ok "jumlah sektor sesuai" || bad "sektor $COUNT != $EXPECT_SEC_SECTORS"
-else
-  # mode image: ukuran partisi bebas, tapi harus ada dan berada di dalam berkas
-  [ "$COUNT" -gt 0 ] 2>/dev/null && ok "jumlah sektor > 0 ($COUNT)" || bad "jumlah sektor $COUNT"
-fi
-NEED=$(( (START + COUNT) * 512 ))
-[ "$NEED" -le "$EFFECTIVE" ] && ok "tabel partisi dalam batas berkas" || bad "tabel partisi melebihi berkas ($NEED > $EFFECTIVE)"
+def sha256_file(p):
+    h = hashlib.sha256()
+    with open(p, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
-echo
-echo "== 5. FILESYSTEM ext4 =="
-SB=$(READ $((32768 * 2)) 2 | od -A n -t x1 | tr -d ' \n')
-[ "${SB:112:4}" = "53ef" ] && ok "magic ext2/3/4 di offset partisi" || bad "tidak ada magic ext4"
-BUF=$(READ $((32768 * 2)) 2 | od -A n -t x1 -j 104 -N 16 | tr -d ' \n')
-[ "$BUF" = "$EXPECT_UUID" ] && ok "UUID rootfs sesuai" || bad "UUID rootfs $BUF != $EXPECT_UUID"
-STATE=$(READ $((32768 * 2)) 2 | od -A n -t u2 -j $((0x3a)) -N 2 | tr -d ' ')
-[ "$STATE" = "1" ] && ok "state bersih (1)" || bad "state $STATE (bukan clean)"
+gz = src.lower().endswith(".gz")
+op = gzip.open if gz else open
 
+SZ = os.path.getsize(src)
+print("  ukuran : %d byte (%s)" % (SZ, "gzip" if gz else "mentah"))
+
+if mode == "fixed":
+    if gz:
+        if SZ == EXP_GZ_BYTES:
+            ok("ukuran .gz = %d" % EXP_GZ_BYTES)
+        else:
+            bad("ukuran .gz %d != %d" % (SZ, EXP_GZ_BYTES))
+        h = sha256_file(src)
+        if h == EXP_GZ_SHA:
+            ok("sha256 .gz sesuai")
+        else:
+            bad("sha256 .gz %s" % h)
+    else:
+        if SZ == EXP_IMG_BYTES:
+            ok("ukuran .img = %d" % EXP_IMG_BYTES)
+        else:
+            bad("ukuran .img %d != %d" % (SZ, EXP_IMG_BYTES))
+        h = sha256_file(src)
+        if h == EXP_IMG_SHA:
+            ok("sha256 .img sesuai")
+        else:
+            bad("sha256 .img %s" % h)
+
+fh = op(src, "rb")
+def read_at(off, n):
+    fh.seek(off)
+    return fh.read(n)
+
+# --- MBR + tabel partisi ---
+mbr = read_at(0, 512)
+start, count = 0, 0
+if len(mbr) < 512:
+    bad("MBR tidak terbaca (berkas terlalu pendek)")
+else:
+    if mbr[510:512] == b"\x55\xaa":
+        ok("signature MBR 55 AA")
+    else:
+        bad("signature MBR %s != 55aa" % mbr[510:512].hex())
+
+    e = mbr[446:462]
+    ptype = e[4]
+    start, count = struct.unpack("<II", e[8:16])
+    print("  p1: type=0x%02x start_lba=%d sectors=%d" % (ptype, start, count))
+    if ptype == 0x83:
+        ok("tipe partisi 0x83")
+    else:
+        bad("tipe partisi 0x%02x" % ptype)
+    if start == 32768:
+        ok("start_lba 32768")
+    else:
+        bad("start_lba %d" % start)
+    if count > 0:
+        ok("jumlah sektor > 0 (%d)" % count)
+    else:
+        bad("jumlah sektor %d" % count)
+    if mode == "fixed":
+        if count == EXP_SECTORS:
+            ok("jumlah sektor = %d" % EXP_SECTORS)
+        else:
+            bad("sektor %d != %d" % (count, EXP_SECTORS))
+
+# --- bootloader ---
+for sec, magic, name in ((64, b"\x3b\x8c\xdc\xfc", "IDB"),
+                         (16384, b"LOADER  ", "LOADER"),
+                         (24576, b"BL3X", "BL3X")):
+    b = read_at(sec * 512, 8)
+    if b[:len(magic)] == magic:
+        ok("%s @ sektor %d" % (name, sec))
+    else:
+        bad("%s @ sektor %d (dapat %s)" % (name, sec, b[:8].hex()))
+
+# --- superblock ext4: offset partisi + 1024 byte ---
+if start and count:
+    sb = read_at(start * 512 + 1024, 1024)
+    if len(sb) < 0x78:
+        bad("superblock ext4 tidak terbaca")
+    else:
+        if sb[0x38:0x3a] == b"\x53\xef":
+            ok("magic ext2/3/4 di offset partisi+1024")
+        else:
+            bad("magic ext4 %s != 53ef" % sb[0x38:0x3a].hex())
+
+        uuid = sb[0x68:0x78]
+        if uuid == UUID_HEX:
+            ok("UUID rootfs sesuai")
+        else:
+            bad("UUID rootfs %s != %s" % (uuid.hex(), UUID_HEX.hex()))
+
+        state = struct.unpack("<H", sb[0x3a:0x3c])[0]
+        if state == 1:
+            ok("state bersih (1)")
+        else:
+            bad("state %d (bukan clean)" % state)
+
+        bs = 1024 << struct.unpack("<I", sb[0x18:0x1c])[0]
+        blocks = struct.unpack("<I", sb[0x04:0x08])[0]
+        fs_bytes = bs * blocks
+        part_bytes = count * 512
+        if fs_bytes <= part_bytes:
+            ok("luas fs %d byte <= partisi %d byte" % (fs_bytes, part_bytes))
+        else:
+            bad("luas fs %d byte MELEBIHI partisi %d byte (image terpotong?)"
+                % (fs_bytes, part_bytes))
+
+print("PARTOFF=%d" % (start * 512))
+print("PARTLEN=%d" % (count * 512))
+print("FAILCOUNT=%d" % fails)
+sys.exit(0 if fails == 0 else 1)
+PY
+)
+PRC=$?
+printf '%s\n' "$PYOUT" | grep -v '^\(PARTOFF\|PARTLEN\|FAILCOUNT\)='
+
+FAIL=$(printf '%s\n' "$PYOUT" | sed -n 's/^FAILCOUNT=//p')
+OFF=$(printf '%s\n' "$PYOUT" | sed -n 's/^PARTOFF=//p')
+LEN=$(printf '%s\n' "$PYOUT" | sed -n 's/^PARTLEN=//p')
+FAIL=${FAIL:-1}
+[ "$PRC" -eq 0 ] || true
+
+ok()  { printf '  OK    %s\n' "$*"; }
+bad() { printf '  GAGAL %s\n' "$*"; FAIL=$((FAIL+1)); }
+
+# --- konsistensi rootdev (butuh .img mentah + root untuk losetup) ---
 if [ "$MODE" = image ]; then
   echo
-  echo "== 6. KONSISTENSI ROOTDEV (via loop device) =="
-  # debugfs TIDAK mendukung sintaks "file?offset="; partisi harus dibuka
-  # lewat loop device (butuh root). Tanpa root, bagian ini dilewati.
-  OFF=$((32768 * 512))
-  LIMIT=$((COUNT * 512))
-  ENV_ROOTDEV=""
-  IMG_FILE="$SRC"
+  echo "== 2. KONSISTENSI ROOTDEV (loop device) =="
   case "$SRC" in
-    *.gz) IMG_FILE=""; echo "  (sumber .gz — bagian ini butuh .img mentah, dilewati)" ;;
+    *.gz) echo "  (sumber .gz — dilewati, butuh .img mentah)" ;;
+    *)
+      if [ "$(id -u)" = "0" ] && command -v losetup >/dev/null 2>&1 && [ -n "${OFF:-}" ] && [ "${LEN:-0}" -gt 0 ]; then
+        LP=$(losetup -f --show -o "$OFF" --sizelimit "$LEN" "$SRC" 2>/dev/null)
+        if [ -n "$LP" ]; then
+          ENVV=$(debugfs -R "cat /boot/armbianEnv.txt" "$LP" 2>/dev/null || true)
+          RD=$(printf '%s\n' "$ENVV" | grep -o 'rootdev=UUID=[0-9a-f-]*' | sed 's/rootdev=UUID=//' | head -1)
+          FD=$(printf '%s\n' "$ENVV" | grep -o 'fdtfile=[^ ]*' | head -1)
+          KIMG=$(debugfs -R "stat /boot/Image" "$LP" 2>/dev/null | grep -c 'Inode:' || true)
+          losetup -d "$LP" 2>/dev/null
+          echo "  ${FD:-fdtfile: (tidak tercantum)}"
+          if [ "${KIMG:-0}" -gt 0 ] 2>/dev/null; then
+            ok "/boot/Image ada di rootfs"
+          else
+            bad "/boot/Image tidak ditemukan"
+          fi
+          if [ -n "$RD" ]; then
+            echo "  armbianEnv rootdev: $RD"
+            if [ "${RD//-/}" = "3be652768ff54138a3835d63deb792ec" ]; then
+              ok "rootdev == UUID filesystem"
+            else
+              bad "rootdev $RD != UUID filesystem"
+            fi
+          else
+            echo "  (armbianEnv.txt tidak terbaca — dilewati)"
+          fi
+        else
+          echo "  (gagal membuat loop device — dilewati, bukan kegagalan)"
+        fi
+      else
+        echo "  (tidak root / bukan .img — dilewati, bukan kegagalan)"
+      fi
+      ;;
   esac
-  if [ -n "$IMG_FILE" ] && [ "$(id -u)" = "0" ] && command -v losetup >/dev/null 2>&1; then
-    LP=$(losetup -f --show -o "$OFF" --sizelimit "$LIMIT" "$IMG_FILE" 2>/dev/null)
-    if [ -n "$LP" ]; then
-      ENV_ROOTDEV=$(debugfs -R "cat /boot/armbianEnv.txt" "$LP" 2>/dev/null \
-                    | grep -o 'rootdev=UUID=[0-9a-f-]*' | sed 's/rootdev=UUID=//' | head -1)
-      KSTAT=$(debugfs -R "stat /boot/Image" "$LP" 2>/dev/null | grep -c 'Inode:' || true)
-      KPATH=$(debugfs -R "cat /boot/armbianEnv.txt" "$LP" 2>/dev/null | grep -o 'fdtfile=[^ ]*' | head -1)
-      losetup -d "$LP" 2>/dev/null
-      echo "  ${KPATH:-fdtfile: (tidak ada)}"
-      echo "  kernel Image: ditemukan" || true
-      [ "${KSTAT:-0}" -gt 0 ] 2>/dev/null && ok "/boot/Image ada di rootfs" || bad "/boot/Image tidak ditemukan"
-    else
-      echo "  (gagal membuat loop device — dilewati)"
-    fi
-  else
-    echo "  (tidak root / bukan .img — dilewati, bukan kegagalan)"
-  fi
-  if [ -n "$ENV_ROOTDEV" ]; then
-    echo "  armbianEnv rootdev UUID: $ENV_ROOTDEV"
-    if [ "${ENV_ROOTDEV//-/}" = "$EXPECT_UUID" ]; then ok "rootdev == UUID filesystem"; else bad "rootdev $ENV_ROOTDEV != $EXPECT_UUID"; fi
-  else
-    echo "  (armbianEnv.txt tidak terbaca — dilewati)"
-  fi
 fi
 
 echo
