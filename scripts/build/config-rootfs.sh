@@ -1,0 +1,141 @@
+#!/bin/bash
+# Konfigurasi rootfs Debian trixie agar bisa boot di RK3399 YSKJ (Armbian boot chain).
+# Dijalankan sebagai root di runner GitHub Actions.
+#
+# Pakai: config-rootfs.sh <rootfs-dir> <stage-dir>
+set -euo pipefail
+export LC_ALL=C
+export DEBIAN_FRONTEND=noninteractive
+
+R=${1:?rootfs dir}
+S=${2:?stage dir}
+UUID_ROOT=${UUID_ROOT:-3be65276-8ff5-4138-a383-5d63deb792ec}
+
+echo "=== 1. Cegah service start selama konfigurasi ==="
+printf '#!/bin/sh\nexit 101\n' > "$R/usr/sbin/policy-rc.d"
+chmod +x "$R/usr/sbin/policy-rc.d"
+
+echo "=== 2. Kernel + modules + firmware dari image dasar ==="
+mkdir -p "$R/lib/modules" "$R/lib/firmware"
+rsync -aH "$S/lib-modules/" "$R/lib/modules/"
+if [ -d "$S/lib-firmware" ]; then
+  rsync -aH "$S/lib-firmware/" "$R/lib/firmware/" || true
+fi
+ls -1 "$R/lib/modules" | sed 's/^/  modules: /'
+du -sh "$R/lib/firmware" 2>/dev/null | sed 's/^/  firmware: /'
+
+echo "=== 3. /boot dari image dasar (kernel, uInitrd, dtb, armbianEnv, boot.scr) ==="
+mkdir -p "$R/boot"
+rsync -aH "$S/boot/" "$R/boot/"
+ls -1 "$R/boot" | head -20 | sed 's/^/  boot: /'
+
+echo "=== 4. Identitas sistem ==="
+cp /etc/resolv.conf "$R/etc/resolv.conf" 2>/dev/null || true
+echo rk3399-trixie > "$R/etc/hostname"
+cat > "$R/etc/hosts" <<'EOF'
+127.0.0.1   localhost
+127.0.1.1   rk3399-trixie
+EOF
+
+cat > "$R/etc/fstab" <<EOF
+UUID=$UUID_ROOT  /      ext4  defaults,noatime,nodiratime,commit=600,errors=remount-ro  0 1
+tmpfs            /tmp   tmpfs defaults,nosuid  0 0
+EOF
+
+[ -f "$S/armbian-release" ] && cp "$S/armbian-release" "$R/etc/armbian-release"
+
+ln -sf /usr/share/zoneinfo/Asia/Jakarta "$R/etc/localtime"
+echo "Asia/Jakarta" > "$R/etc/timezone"
+
+echo "=== 5. Akun: root/root (sama seperti build vendor; ganti setelah login) ==="
+chroot "$R" /usr/bin/env bash -c 'echo "root:root" | chpasswd'
+chroot "$R" /usr/bin/env bash -c 'passwd -S root'
+
+echo "=== 6. SSH: izinkan root pakai password ==="
+sed -i 's/^#\?PermitRootLogin.*/PermitRootLogin yes/'   "$R/etc/ssh/sshd_config"
+sed -i 's/^#\?PasswordAuthentication.*/PasswordAuthentication yes/' "$R/etc/ssh/sshd_config"
+sed -i 's/^#\?UsePAM.*/UsePAM yes/' "$R/etc/ssh/sshd_config"
+grep -E '^(PermitRootLogin|PasswordAuthentication|UsePAM)' "$R/etc/ssh/sshd_config" | sed 's/^/  /'
+
+echo "=== 7. Jaringan: DHCP di eth0 lewat systemd-networkd ==="
+mkdir -p "$R/etc/systemd/network"
+cat > "$R/etc/systemd/network/10-eth0.network" <<'EOF'
+[Match]
+Name=eth0
+
+[Network]
+DHCP=yes
+EOF
+cat > "$R/etc/systemd/resolved.conf" <<'EOF'
+[Resolve]
+DNS=1.1.1.1 8.8.8.8
+FallbackDNS=9.9.9.9
+EOF
+
+echo "=== 8. Console serial ttyS2 @ 1500000 (kanal debug RK3399) ==="
+mkdir -p "$R/etc/systemd/system/serial-getty@ttyS2.service.d"
+cat > "$R/etc/systemd/system/serial-getty@ttyS2.service.d/override.conf" <<'EOF'
+[Service]
+ExecStart=
+ExecStart=-/sbin/agetty -o '-p -- \\u' --keep-baud 1500000,115200,57600,38400,9600 %I $TERM
+EOF
+
+echo "=== 9. Auto-resize rootfs saat boot pertama ==="
+cat > "$R/usr/local/sbin/firstboot-resize.sh" <<'EOF'
+#!/bin/sh
+# Melebarkan partisi root + filesystem ke seluruh media (sekali saja).
+set -u
+ROOT=$(findmnt -no SOURCE /) || exit 0
+case "$ROOT" in
+  /dev/mmcblk*p*|/dev/sd*p*|/dev/nvme*n*p*) ;;
+  *) exit 0 ;;
+esac
+DISK=/dev/$(lsblk -no pkname "$ROOT" | head -1)
+PART=$(cat "/sys/class/block/$(basename "$ROOT")/partition" 2>/dev/null) || exit 0
+[ -b "$DISK" ] || exit 0
+growpart "$DISK" "$PART" || true
+resize2fs "$ROOT" || true
+rm -f /etc/firstboot-resize.pending
+EOF
+chmod +x "$R/usr/local/sbin/firstboot-resize.sh"
+touch "$R/etc/firstboot-resize.pending"
+
+cat > "$R/etc/systemd/system/firstboot-resize.service" <<'EOF'
+[Unit]
+Description=Perluas partisi root ke seluruh media
+After=local-fs.target
+ConditionPathExists=/etc/firstboot-resize.pending
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/firstboot-resize.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+echo "=== 10. Aktifkan service ==="
+chroot "$R" /usr/bin/env bash -c '
+  systemctl enable ssh.service
+  systemctl enable systemd-networkd.service
+  systemctl enable systemd-resolved.service || true
+  systemctl enable serial-getty@ttyS2.service
+  systemctl enable firstboot-resize.service
+  systemctl set-default multi-user.target
+' 2>&1 | sed 's/^/  /'
+
+echo "=== 11. Bersih-bersih ==="
+rm -f "$R/usr/sbin/policy-rc.d"
+rm -rf "$R/var/lib/apt/lists"/*
+chroot "$R" /usr/bin/env bash -c 'apt-get clean' || true
+
+echo "=== 12. Verifikasi rootfs ==="
+du -sh "$R" | sed 's/^/  ukuran: /'
+grep -E '^(PRETTY_NAME|VERSION_ID)=' "$R/etc/os-release" | sed 's/^/  /'
+printf '  paket terdaftar : '; grep -c '^Package:' "$R/var/lib/dpkg/status"
+printf '  /sbin/init      : '; readlink -f "$R/sbin/init"
+printf '  arch /bin/bash  : '; file -b "$R/bin/bash"
+printf '  kernel image    : '; ls -l "$R/boot/Image" 2>/dev/null | awk '{print $5" byte"}'
+printf '  armbianEnv rootdev: '; grep -o 'rootdev=[^ ]*' "$R/boot/armbianEnv.txt" 2>/dev/null
+echo "SELESAI config-rootfs"

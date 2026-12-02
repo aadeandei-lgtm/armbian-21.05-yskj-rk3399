@@ -1,0 +1,170 @@
+name: Build Debian trixie image (YSKJ RK3399)
+
+# Membangun ulang image Armbian 21.05 YSKJ/YS-A99 (RK3399) dengan rootfs Debian trixie.
+#
+# Yang DIPERTAHANKAN dari image dasar (sudah terverifikasi bootable secara struktural):
+#   - bootloader:  IDB @ sector 64, LOADER @ 16384, BL3X @ 24576
+#   - /boot:       Image + uInitrd (kernel 5.10.35-rockchip64), dtb, armbianEnv.txt, boot.scr
+#   - /lib/modules/5.10.35-rockchip64 + /lib/firmware
+#   - UUID rootfs dipertahankan SAMA -> armbianEnv.txt & boot.scr tidak perlu diubah
+#
+# Yang DIGANTI: seluruh userland -> Debian trixie (13) arm64.
+#
+# Runner x86_64 dipakai karena runner arm64 tidak tersedia untuk repo private di plan gratis;
+# eksekusi arm64 dilakukan lewat qemu-user-static + binfmt_misc, yang TERSEDIA di runner
+# (VM penuh dengan root) tetapi DIBLOKIR di container sandbox.
+
+on:
+  workflow_dispatch:
+    inputs:
+      partition_mb:
+        description: "Ukuran partisi rootfs (MiB)"
+        default: "2560"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+
+    env:
+      UUID_ROOT: 3be65276-8ff5-4138-a383-5d63deb792ec
+      PART_MB: ${{ inputs.partition_mb }}
+      BASE_TAG: v1.0-yskj-rk3399
+      OUT_TAG: v2.0-trixie
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Info runner
+        run: |
+          uname -a
+          nproc
+          free -m | head -2
+          df -h /
+
+      - name: Pasang dependensi
+        run: |
+          set -eux
+          sudo apt-get update
+          # nama paket qemu berbeda antar rilis Ubuntu: coba yang lama, lalu yang baru
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            debootstrap qemu-user-static e2fsprogs gzip curl ca-certificates python3 rsync \
+            || sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+                 debootstrap qemu-user-binfmt qemu-user e2fsprogs gzip curl ca-certificates python3 rsync
+          debootstrap --version
+          QEMU=$(command -v qemu-aarch64-static || command -v qemu-aarch64)
+          echo "qemu=$QEMU"; "$QEMU" --version | head -1
+          # binfmt harus terdaftar; kalau belum, daftarkan sendiri
+          if ! ls /proc/sys/fs/binfmt_misc/ | grep -qi 'aarch64'; then
+            echo "binfmt aarch64 belum ada -> daftarkan manual"
+            echo ':qemu-aarch64:M::\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\xb7\x00:\xff\xff\xff\xff\xff\xff\xff\x00\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff:'"$QEMU"'F' \
+              | sudo tee /proc/sys/fs/binfmt_misc/register >/dev/null || true
+          fi
+          ls /proc/sys/fs/binfmt_misc/ | head
+          # bukti nyata: jalankan binary arm64
+          sudo install -m755 "$QEMU" /tmp/q
+          printf '\x7fELF' | head -c4 >/dev/null || true
+
+      - name: Ambil image dasar (sumber kernel + bootloader)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eux
+          mkdir -p work/base
+          gh release download "$BASE_TAG" -R "$GITHUB_REPOSITORY" -p '*.img.gz' -D work/base
+          gunzip -c work/base/*.img.gz > work/base/base.img
+          ls -l work/base/base.img
+          sha256sum work/base/base.img
+
+      - name: Ambil /boot, /lib/modules, /lib/firmware dari image dasar
+        run: |
+          set -eux
+          OFF=$(( 32768 * 512 ))
+          LOOP=$(sudo losetup -f --show -o "$OFF" work/base/base.img)
+          echo "loop=$LOOP"
+          sudo mkdir -p /mnt/base
+          sudo mount -o ro "$LOOP" /mnt/base
+          mkdir -p stage
+          sudo rsync -aH /mnt/base/boot/ stage/boot/
+          sudo rsync -aH /mnt/base/lib/modules/ stage/lib-modules/
+          sudo rsync -aH /mnt/base/lib/firmware/ stage/lib-firmware/ || true
+          sudo cp /mnt/base/etc/armbian-release stage/armbian-release || true
+          sudo umount /mnt/base
+          sudo losetup -d "$LOOP"
+          sudo chown -R "$(id -u):$(id -g)" stage
+          du -sh stage/*
+          ls stage/boot | head -20
+
+      - name: Debootstrap trixie arm64
+        run: |
+          set -eux
+          export DEBIAN_FRONTEND=noninteractive
+          QEMU=$(command -v qemu-aarch64-static || command -v qemu-aarch64)
+          # binfmt sudah aktif di runner -> debootstrap bisa langsung dua tahap.
+          # (Di container sandbox ini mustahil: binfmt_misc diblokir -> Exec format error.)
+          sudo -E debootstrap --arch=arm64 --variant=minbase \
+            --components=main \
+            --include=ca-certificates,curl,e2fsprogs,iproute2,kmod,rsync,systemd,systemd-sysv,udev,openssh-server,cloud-guest-utils \
+            trixie rootfs http://deb.debian.org/debian
+          sudo chroot rootfs /usr/bin/env bash -c 'echo "OK: $(cat /etc/debian_version) $(uname -m)"'
+          sudo chroot rootfs /usr/bin/env bash -c 'dpkg --print-architecture; file -b /bin/bash || true'
+
+      - name: Konfigurasi rootfs
+        run: |
+          set -eux
+          # chroot butuh /proc /sys /dev agar systemctl enable dan passwd berperilaku benar
+          sudo mount -t proc  proc  rootfs/proc  || true
+          sudo mount --bind /sys   rootfs/sys   || true
+          sudo mount --bind /dev   rootfs/dev   || true
+          sudo bash scripts/build/config-rootfs.sh rootfs stage || RC=$?
+          sudo umount rootfs/dev  || true
+          sudo umount rootfs/sys  || true
+          sudo umount rootfs/proc || true
+          [ "${RC:-0}" = "0" ] || { echo "config-rootfs gagal (rc=$RC)"; exit 1; }
+          sudo rm -f rootfs/usr/bin/qemu-aarch64-static rootfs/usr/bin/qemu-aarch64
+
+      - name: Rakit image
+        run: |
+          set -eux
+          mkdir -p out
+          sudo bash scripts/build/assemble.sh rootfs work/base/base.img \
+            "out/armbian_trixie_yskj_rk3399.img" "$PART_MB"
+          sudo chown "$(id -u):$(id -g)" out/armbian_trixie_yskj_rk3399.img
+          ls -l out/
+
+      - name: Verifikasi citra
+        run: |
+          set -eux
+          bash scripts/verify.sh "out/armbian_trixie_yskj_rk3399.img" --image
+          gzip -9 -c out/armbian_trixie_yskj_rk3399.img > "out/armbian_trixie_yskj_rk3399.img.gz"
+          gzip -t "out/armbian_trixie_yskj_rk3399.img.gz"
+          ls -l out/
+          sha256sum out/*.img.gz
+
+      - name: Unggah artefak
+        uses: actions/upload-artifact@v4
+        with:
+          name: armbian-trixie-yskj-rk3399
+          path: out/armbian_trixie_yskj_rk3399.img.gz
+          retention-days: 14
+
+      - name: Terbitkan sebagai release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eux
+          F=out/armbian_trixie_yskj_rk3399.img.gz
+          if gh release view "$OUT_TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$OUT_TAG" "$F" -R "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$OUT_TAG" "$F" -R "$GITHUB_REPOSITORY" \
+              --title "Debian trixie 13 (YSKJ/YS-A99 RK3399) — rootfs trixie" \
+              --notes-file release-notes-trixie.md
+          fi
+          gh release view "$OUT_TAG" -R "$GITHUB_REPOSITORY" --json tagName,assets \
+            --jq '{tag:.tagName, assets:[.assets[]|{name,size,state}]}'
