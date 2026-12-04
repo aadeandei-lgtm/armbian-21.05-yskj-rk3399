@@ -118,6 +118,86 @@ date  : $(date -u +%Y-%m-%dT%H:%M:%SZ)
 netfix: end0/Type=ether + timesyncd + rtc-sync
 EOF
 
+echo "=== 8d. Pemberi makan watchdog EKSTERNAL di GPIO3_B2 (gpio 106) ==="
+# Kenapa perlu: pada board YSKJ/Bozz ada supervisor IC di luar SoC yang memutus
+# daya kalau tidak dipoké. Android lolos karena jalur vendor menyentuh pin itu;
+# kernel Armbian 5.10.35 tidak punya driver-nya (CONFIG_GPIO_WATCHDOG=n), sehingga
+# board reset tepat ~208 s setelah power-on. Service ini memoké pin tadi 1 Hz
+# dari userspace, sepenuhnya reversibel: sysfs di memori, tidak menyentuh boot.
+#
+# Nomor pin: GPIO3_B2 -> bank*32 + grup*8 + bit = 3*32 + 1*8 + 2 = 106
+#   gpiochip96 (label gpio3) base=96, line 10 -> 106
+# Pin ini MUX UNCLAIMED di DT, jadi tidak rebutan dengan driver lain.
+cat > "$R/etc/default/gpio-wdt-feed" <<'EOF'
+# Pin watchdog eksternal. Ubah hanya kalau skema board menyebut pin lain.
+PIN=106
+EOF
+
+cat > "$R/usr/local/sbin/gpio-wdt-feed.sh" <<'EOF'
+#!/bin/sh
+# Pemberi makan watchdog EKSTERNAL di GPIO3_B2 (global gpio 106).
+# Aman: hanya menulis sysfs /sys/class/gpio. Tidak menyentuh /dev/mem,
+# tidak mengubah DT, tidak menyentuh boot. Hentikan dengan `systemctl stop`.
+set -u
+
+G=/sys/class/gpio
+PIN=106
+[ -r /etc/default/gpio-wdt-feed ] && . /etc/default/gpio-wdt-feed
+
+[ -d "$G" ] || { echo "gpio-wdt-feed: $G tidak ada" >&2; exit 1; }
+
+# Export sekali; kalau sudah ada, langsung pakai.
+if [ ! -d "$G/gpio$PIN" ]; then
+  echo "$PIN" > "$G/export" 2>/dev/null || true
+  i=0
+  while [ ! -d "$G/gpio$PIN" ] && [ "$i" -lt 30 ]; do
+    sleep 0.1
+    i=$((i + 1))
+  done
+fi
+
+if [ ! -d "$G/gpio$PIN" ]; then
+  echo "gpio-wdt-feed: gpio$PIN gagal diexport, keluar" >&2
+  exit 1
+fi
+
+echo out > "$G/gpio$PIN/direction" 2>/dev/null || true
+
+# Toggle 1 Hz. Pin tidak pernah diam lebih dari 0,5 s.
+while :; do
+  echo 1 > "$G/gpio$PIN/value" 2>/dev/null || true
+  sleep 0.5
+  echo 0 > "$G/gpio$PIN/value" 2>/dev/null || true
+  sleep 0.5
+done
+EOF
+chmod +x "$R/usr/local/sbin/gpio-wdt-feed.sh"
+
+cat > "$R/etc/systemd/system/gpio-wdt-feed.service" <<'EOF'
+[Unit]
+Description=Pemberi makan watchdog eksternal (GPIO3_B2 / gpio 106)
+Documentation=file:/usr/local/sbin/gpio-wdt-feed.sh
+# Jangan menunggu network/DBus: watchdog habis ~208 s sejak power-on,
+# sedangkan prompt login baru muncul ~127 s. Semakin awal, margin makin lebar.
+DefaultDependencies=no
+# JANGAN pakai After=sysinit.target bersama WantedBy=sysinit.target: itu siklus
+# dependensi, dan systemd memutusnya dengan membuang ordering-nya — tujuan
+# "start sedini mungkin" hilang tanpa pesan jelas. local-fs.target sudah selesai
+# sebelum sysinit.target, jadi ini prasyarat yang sah tanpa membentuk siklus.
+After=local-fs.target
+ConditionPathExists=/sys/class/gpio/export
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/gpio-wdt-feed.sh
+Restart=always
+RestartSec=0.2
+Nice=-10
+
+[Install]
+WantedBy=sysinit.target
+EOF
+
 echo "=== 9. Auto-resize rootfs saat boot pertama ==="
 cat > "$R/usr/local/sbin/firstboot-resize.sh" <<'EOF'
 #!/bin/sh
@@ -162,6 +242,7 @@ chroot "$R" /usr/bin/env bash -c '
   systemctl enable rtc-sync.service || true
   systemctl enable serial-getty@ttyS2.service
   systemctl enable firstboot-resize.service
+  systemctl enable gpio-wdt-feed.service
   systemctl set-default multi-user.target
 ' 2>&1 | sed 's/^/  /'
 
